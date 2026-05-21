@@ -179,3 +179,61 @@ on conflict (subject_id, name) do nothing;
 -- truncate table questions restart identity cascade;
 -- delete from chapters;
 -- Re-run this full schema file after executing the two statements above.
+
+-- #genai - User profile table used by auth context (includes admin flag).
+create table if not exists profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text not null,
+  is_admin boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- #genai - Persisted AI analysis history per user and paper.
+create table if not exists exam_analyses (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  paper_id text not null,
+  answers jsonb not null default '{}'::jsonb,
+  time_spent jsonb not null default '{}'::jsonb,
+  score_correct int not null default 0,
+  score_incorrect int not null default 0,
+  score_total int not null default 0,
+  analysis jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists exam_analyses_user_paper_created_idx
+  on exam_analyses(user_id, paper_id, created_at desc);
+
+-- #genai - Auto-create profile when a new auth user signs up.
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.profiles (id, email, is_admin)
+  values (new.id, coalesce(new.email, ''), false)
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- #genai - RLS: users can read and create their own profile row.
+alter table profiles enable row level security;
+
+drop policy if exists "profiles_select_own" on profiles;
+create policy "profiles_select_own"
+  on profiles for select
+  using (auth.uid() = id);
+
+drop policy if exists "profiles_insert_own" on profiles;
+create policy "profiles_insert_own"
+  on profiles for insert
+  with check (auth.uid() = id);

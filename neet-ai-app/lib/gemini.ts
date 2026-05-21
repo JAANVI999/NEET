@@ -5,31 +5,59 @@ import { subjectLabel } from "@/lib/questions";
 import { computeScore } from "@/lib/scoring";
 import { type AnalysisOutput, type AttemptState, type QuestionRecord } from "@/lib/types";
 
-type AttemptQuestionRow = {
+// Full detail row for wrong/unanswered questions — includes explanation so Gemini knows the correct concept.
+type WrongRow = {
   question_number: number;
   subject: string;
   chapter: string;
   subtopic: string;
+  difficulty: "low" | "medium" | "high";
   question_text: string;
   options: string[];
   correct_option: string;
+  selected_option: string | null; // null means unanswered
+  explanation: string | null;
   question_image_url: string | null;
-  selected_option: string | null;
-  is_correct: boolean;
-  is_marked_for_review: boolean;
-  time_spent_seconds: number;
-  difficulty_estimate: "low" | "medium" | "high";
   has_visual: boolean;
+  time_spent_seconds: number;
+  is_marked_for_review: boolean;
+  pace_flag: "fast_wrong" | "slow_wrong" | "normal" | "unanswered";
 };
 
-type AggregateRow = {
-  key: string;
-  attempted_questions: number;
+// Lightweight row for correctly answered questions — saves tokens; Gemini only needs performance data.
+type CorrectRow = {
+  question_number: number;
+  subject: string;
+  chapter: string;
+  subtopic: string;
+  difficulty: "low" | "medium" | "high";
+  time_spent_seconds: number;
+  pace_flag: "slow_correct" | "normal";
+};
+
+type SubjectAccuracyRow = {
+  subject: string;
+  total_questions: number;
+  attempted: number;
   correct: number;
   incorrect: number;
+  unanswered: number;
+  accuracy_of_attempted_pct: number;
+  accuracy_of_total_pct: number;
   total_time_seconds: number;
-  avg_time_seconds: number;
-  accuracy_percent: number;
+  avg_time_per_attempted_sec: number;
+};
+
+type ChapterAccuracyRow = {
+  subject: string;
+  chapter: string;
+  total_questions: number;
+  attempted: number;
+  correct: number;
+  incorrect: number;
+  unanswered: number;
+  accuracy_of_total_pct: number;
+  total_time_seconds: number;
 };
 
 type PaceIssueRow = {
@@ -40,60 +68,148 @@ type PaceIssueRow = {
   selected_option: string;
   correct_option: string;
   time_spent_seconds: number;
-  difficulty_estimate: "low" | "medium" | "high";
+  difficulty: "low" | "medium" | "high";
   has_visual: boolean;
 };
 
-type WrongVisualRow = AttemptQuestionRow & { question_image_url: string; selected_option: string };
+// Used only for multimodal image injection
+
+function parseModelJson<T>(rawText: string): T {
+  const trimmed = rawText.trim();
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const withoutFence = trimmed.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    try {
+      return JSON.parse(withoutFence) as T;
+    } catch {
+      const firstBrace = withoutFence.indexOf("{");
+      const lastBrace = withoutFence.lastIndexOf("}");
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        const maybeJson = withoutFence.slice(firstBrace, lastBrace + 1);
+        return JSON.parse(maybeJson) as T;
+      }
+      throw new Error("Model response was not valid JSON");
+    }
+  }
+}
 
 function average(total: number, count: number) {
   if (count === 0) return 0;
   return Number((total / count).toFixed(2));
 }
 
-function accuracy(correct: number, total: number) {
-  if (total === 0) return 0;
-  return Number(((correct / total) * 100).toFixed(2));
+function pct(numerator: number, denominator: number) {
+  if (denominator === 0) return 0;
+  return Number(((numerator / denominator) * 100).toFixed(2));
 }
 
-function aggregateRows(
-  rows: AttemptQuestionRow[],
-  getKey: (row: AttemptQuestionRow) => string
-): AggregateRow[] {
+function difficultyLabel(q: QuestionRecord): "low" | "medium" | "high" {
+  return q.difficulty === "easy" ? "low" : q.difficulty === "hard" ? "high" : "medium";
+}
+
+function computeSubjectAccuracy(
+  questions: QuestionRecord[],
+  attempt: AttemptState,
+  avgAttemptTime: number
+): SubjectAccuracyRow[] {
   const groups = new Map<
     string,
     {
-      attempted_questions: number;
+      total: number;
+      attempted: number;
       correct: number;
       incorrect: number;
-      total_time_seconds: number;
+      unanswered: number;
+      total_time: number;
     }
   >();
 
-  for (const row of rows) {
-    if (!row.selected_option) continue;
-    const key = getKey(row);
-    const current = groups.get(key) ?? {
-      attempted_questions: 0,
-      correct: 0,
-      incorrect: 0,
-      total_time_seconds: 0,
+  for (const q of questions) {
+    const subj = subjectLabel(q.subject_id);
+    const g = groups.get(subj) ?? {
+      total: 0, attempted: 0, correct: 0, incorrect: 0, unanswered: 0, total_time: 0,
     };
-    current.attempted_questions += 1;
-    current.total_time_seconds += row.time_spent_seconds;
-    if (row.is_correct) current.correct += 1;
-    else current.incorrect += 1;
-    groups.set(key, current);
+    g.total += 1;
+    const sel = attempt.answers[q.question_number];
+    const time = attempt.timeSpentByQuestion?.[q.question_number] ?? 0;
+    if (!sel) {
+      g.unanswered += 1;
+    } else {
+      g.attempted += 1;
+      g.total_time += time;
+      if (isAnswerCorrect(q, sel)) g.correct += 1;
+      else g.incorrect += 1;
+    }
+    groups.set(subj, g);
   }
 
-  return [...groups.entries()]
-    .map(([key, value]) => ({
-      key,
-      ...value,
-      avg_time_seconds: average(value.total_time_seconds, value.attempted_questions),
-      accuracy_percent: accuracy(value.correct, value.attempted_questions),
+  return [...groups.entries()].map(([subject, g]) => ({
+    subject,
+    total_questions: g.total,
+    attempted: g.attempted,
+    correct: g.correct,
+    incorrect: g.incorrect,
+    unanswered: g.unanswered,
+    accuracy_of_attempted_pct: pct(g.correct, g.attempted),
+    accuracy_of_total_pct: pct(g.correct, g.total),
+    total_time_seconds: g.total_time,
+    avg_time_per_attempted_sec: average(g.total_time, g.attempted),
+  }));
+}
+
+function computeChapterAccuracy(
+  questions: QuestionRecord[],
+  attempt: AttemptState
+): ChapterAccuracyRow[] {
+  const groups = new Map<
+    string,
+    {
+      subject: string;
+      chapter: string;
+      total: number;
+      attempted: number;
+      correct: number;
+      incorrect: number;
+      unanswered: number;
+      total_time: number;
+    }
+  >();
+
+  for (const q of questions) {
+    const subj = subjectLabel(q.subject_id);
+    const key = `${subj}::${q.chapter_name}`;
+    const g = groups.get(key) ?? {
+      subject: subj, chapter: q.chapter_name,
+      total: 0, attempted: 0, correct: 0, incorrect: 0, unanswered: 0, total_time: 0,
+    };
+    g.total += 1;
+    const sel = attempt.answers[q.question_number];
+    const time = attempt.timeSpentByQuestion?.[q.question_number] ?? 0;
+    if (!sel) {
+      g.unanswered += 1;
+    } else {
+      g.attempted += 1;
+      g.total_time += time;
+      if (isAnswerCorrect(q, sel)) g.correct += 1;
+      else g.incorrect += 1;
+    }
+    groups.set(key, g);
+  }
+
+  return [...groups.values()]
+    .map((g) => ({
+      subject: g.subject,
+      chapter: g.chapter,
+      total_questions: g.total,
+      attempted: g.attempted,
+      correct: g.correct,
+      incorrect: g.incorrect,
+      unanswered: g.unanswered,
+      accuracy_of_total_pct: pct(g.correct, g.total),
+      total_time_seconds: g.total_time,
     }))
-    .sort((a, b) => b.total_time_seconds - a.total_time_seconds);
+    .sort((a, b) => a.accuracy_of_total_pct - b.accuracy_of_total_pct); // weakest first
 }
 
 export async function generateAttemptAnalysis(params: {
@@ -110,47 +226,124 @@ export async function generateAttemptAnalysis(params: {
   const model = genAi.getGenerativeModel({ model: "gemini-2.5-pro" });
   const score = computeScore(questions, attempt.answers);
 
-  const attemptRows: AttemptQuestionRow[] = questions.map((question) => {
-    const selected = attempt.answers[question.question_number] ?? null;
-    return {
-      question_number: question.question_number,
-      subject: subjectLabel(question.subject_id),
-      chapter: question.chapter_name,
-      subtopic: question.subtopic ?? question.chapter_name,
-      question_text: question.question_text,
-      options: question.options.map((option) => `${option.label}. ${option.text}`),
-      correct_option: question.correct_option,
-      question_image_url: question.question_image_url ?? null,
-      selected_option: selected,
-      is_correct: selected ? isAnswerCorrect(question, selected) : false,
-      is_marked_for_review: attempt.markedForReview.includes(question.question_number),
-      time_spent_seconds: attempt.timeSpentByQuestion?.[question.question_number] ?? 0,
-      difficulty_estimate:
-        question.difficulty === "easy"
-          ? "low"
-          : question.difficulty === "hard"
-            ? "high"
-            : "medium",
-      has_visual: question.has_visual,
-    };
-  });
+  // ── Compute overall timing baseline first so pace flags can reference it ──────────────────────
+  const totalAttemptedTime = questions.reduce((sum, q) => {
+    if (!attempt.answers[q.question_number]) return sum;
+    return sum + (attempt.timeSpentByQuestion?.[q.question_number] ?? 0);
+  }, 0);
+  const totalAttempted = score.correct + score.incorrect;
+  const avgAttemptTime = average(totalAttemptedTime, totalAttempted);
+  const fastThreshold = avgAttemptTime * 0.5;
+  const slowThreshold = avgAttemptTime * 1.5;
 
-  const attemptedRows = attemptRows.filter((row) => row.selected_option);
-  const incorrectRows = attemptedRows.filter((row) => !row.is_correct);
-  const correctRows = attemptedRows.filter((row) => row.is_correct);
+  // ── Build wrong rows (incorrect + unanswered) — full detail with explanation ─────────────────
+  const wrongRows: WrongRow[] = [];
+  const correctRows: CorrectRow[] = [];
+  let avgTimeOnCorrectAcc = 0;
+  let avgTimeOnIncorrectAcc = 0;
 
-  const totalAttemptedTime = attemptedRows.reduce((sum, row) => sum + row.time_spent_seconds, 0);
-  const avgAttemptTime = average(totalAttemptedTime, attemptedRows.length);
-  const avgTimeOnCorrect = average(
-    correctRows.reduce((sum, row) => sum + row.time_spent_seconds, 0),
-    correctRows.length
-  );
-  const avgTimeOnIncorrect = average(
-    incorrectRows.reduce((sum, row) => sum + row.time_spent_seconds, 0),
-    incorrectRows.length
-  );
+  for (const q of questions) {
+    const selected = attempt.answers[q.question_number] ?? null;
+    const time = attempt.timeSpentByQuestion?.[q.question_number] ?? 0;
+    const diff = difficultyLabel(q);
+    const subj = subjectLabel(q.subject_id);
+    const subtopic = q.subtopic ?? q.chapter_name;
 
-  const toPaceIssue = (row: AttemptQuestionRow): PaceIssueRow => ({
+    if (!selected) {
+      // Unanswered — include in wrong_rows so Gemini sees skipped chapters
+      wrongRows.push({
+        question_number: q.question_number,
+        subject: subj,
+        chapter: q.chapter_name,
+        subtopic,
+        difficulty: diff,
+        question_text: q.question_text,
+        options: q.options.map((o) => `${o.label}. ${o.text}`),
+        correct_option: q.correct_option,
+        selected_option: null,
+        explanation: q.explanation ?? null,
+        question_image_url: q.question_image_url ?? null,
+        has_visual: q.has_visual,
+        time_spent_seconds: time,
+        is_marked_for_review: attempt.markedForReview.includes(q.question_number),
+        pace_flag: "unanswered",
+      });
+    } else if (!isAnswerCorrect(q, selected)) {
+      // Wrong answer
+      avgTimeOnIncorrectAcc += time;
+      let pace_flag: WrongRow["pace_flag"] = "normal";
+      if (time < fastThreshold) pace_flag = "fast_wrong";
+      else if (time > slowThreshold) pace_flag = "slow_wrong";
+      wrongRows.push({
+        question_number: q.question_number,
+        subject: subj,
+        chapter: q.chapter_name,
+        subtopic,
+        difficulty: diff,
+        question_text: q.question_text,
+        options: q.options.map((o) => `${o.label}. ${o.text}`),
+        correct_option: q.correct_option,
+        selected_option: selected,
+        explanation: q.explanation ?? null,
+        question_image_url: q.question_image_url ?? null,
+        has_visual: q.has_visual,
+        time_spent_seconds: time,
+        is_marked_for_review: attempt.markedForReview.includes(q.question_number),
+        pace_flag,
+      });
+    } else {
+      // Correct answer — lightweight summary only
+      avgTimeOnCorrectAcc += time;
+      const pace_flag: CorrectRow["pace_flag"] = time > slowThreshold ? "slow_correct" : "normal";
+      correctRows.push({
+        question_number: q.question_number,
+        subject: subj,
+        chapter: q.chapter_name,
+        subtopic,
+        difficulty: diff,
+        time_spent_seconds: time,
+        pace_flag,
+      });
+    }
+  }
+
+  const avgTimeOnCorrect = average(avgTimeOnCorrectAcc, correctRows.length);
+  const avgTimeOnIncorrect = average(avgTimeOnIncorrectAcc, wrongRows.filter((r) => r.selected_option).length);
+
+  // ── Accuracy tables over all 180 questions (not just attempted) ───────────────────────────────
+  const subjectAccuracy = computeSubjectAccuracy(questions, attempt, avgAttemptTime);
+  const chapterAccuracy = computeChapterAccuracy(questions, attempt);
+
+  // ── Difficulty breakdown (over all questions including unanswered) ────────────────────────────
+  const accuracyByDifficulty = {
+    easy: { correct: 0, incorrect: 0, unanswered: 0, total: 0 },
+    medium: { correct: 0, incorrect: 0, unanswered: 0, total: 0 },
+    hard: { correct: 0, incorrect: 0, unanswered: 0, total: 0 },
+  };
+  for (const q of questions) {
+    const key = q.difficulty === "easy" ? "easy" : q.difficulty === "hard" ? "hard" : "medium";
+    accuracyByDifficulty[key].total += 1;
+    const sel = attempt.answers[q.question_number];
+    if (!sel) accuracyByDifficulty[key].unanswered += 1;
+    else if (isAnswerCorrect(q, sel)) accuracyByDifficulty[key].correct += 1;
+    else accuracyByDifficulty[key].incorrect += 1;
+  }
+
+  // ── Visual vs text-only (all questions) ──────────────────────────────────────────────────────
+  const visualGroups = { visual: { correct: 0, wrong: 0, unanswered: 0, time: 0 },
+                         text_only: { correct: 0, wrong: 0, unanswered: 0, time: 0 } };
+  for (const q of questions) {
+    const grp = q.has_visual ? visualGroups.visual : visualGroups.text_only;
+    const sel = attempt.answers[q.question_number];
+    const time = attempt.timeSpentByQuestion?.[q.question_number] ?? 0;
+    if (!sel) grp.unanswered += 1;
+    else if (isAnswerCorrect(q, sel)) { grp.correct += 1; grp.time += time; }
+    else { grp.wrong += 1; grp.time += time; }
+  }
+
+  // ── Top pace offenders ────────────────────────────────────────────────────────────────────────
+  const incorrectAnsweredRows = wrongRows.filter((r) => r.selected_option);
+  const toPaceIssue = (row: WrongRow): PaceIssueRow => ({
     question_number: row.question_number,
     subject: row.subject,
     chapter: row.chapter,
@@ -158,83 +351,111 @@ export async function generateAttemptAnalysis(params: {
     selected_option: row.selected_option || "NA",
     correct_option: row.correct_option,
     time_spent_seconds: row.time_spent_seconds,
-    difficulty_estimate: row.difficulty_estimate,
+    difficulty: row.difficulty,
     has_visual: row.has_visual,
   });
-
-  const top5SlowestWrong = [...incorrectRows]
+  const top5SlowestWrong = [...incorrectAnsweredRows]
     .sort((a, b) => b.time_spent_seconds - a.time_spent_seconds)
     .slice(0, 5)
     .map(toPaceIssue);
-  const top5FastestWrong = [...incorrectRows]
+  const top5FastestWrong = [...incorrectAnsweredRows]
     .sort((a, b) => a.time_spent_seconds - b.time_spent_seconds)
     .slice(0, 5)
     .map(toPaceIssue);
 
-  const accuracyByDifficulty = {
-    easy: { correct: 0, total: 0 },
-    medium: { correct: 0, total: 0 },
-    hard: { correct: 0, total: 0 },
-  };
-  for (const row of attemptedRows) {
-    const key =
-      row.difficulty_estimate === "low"
-        ? "easy"
-        : row.difficulty_estimate === "high"
-          ? "hard"
-          : "medium";
-    accuracyByDifficulty[key].total += 1;
-    if (row.is_correct) {
-      accuracyByDifficulty[key].correct += 1;
-    }
-  }
-
-  const visualRows = attemptedRows.filter((row) => row.has_visual);
-  const textOnlyRows = attemptedRows.filter((row) => !row.has_visual);
-  const visualQuestionStats = {
-    visual: {
-      correct: visualRows.filter((row) => row.is_correct).length,
-      total: visualRows.length,
-      avg_time_seconds: average(
-        visualRows.reduce((sum, row) => sum + row.time_spent_seconds, 0),
-        visualRows.length
-      ),
-    },
-    text_only: {
-      correct: textOnlyRows.filter((row) => row.is_correct).length,
-      total: textOnlyRows.length,
-      avg_time_seconds: average(
-        textOnlyRows.reduce((sum, row) => sum + row.time_spent_seconds, 0),
-        textOnlyRows.length
-      ),
-    },
-  };
-
-  const timeAggregates = {
-    by_subject: aggregateRows(attemptRows, (row) => row.subject),
-    by_chapter: aggregateRows(attemptRows, (row) => `${row.subject}::${row.chapter}`),
-    by_subtopic: aggregateRows(
-      attemptRows,
-      (row) => `${row.subject}::${row.chapter}::${row.subtopic}`
-    ),
-  };
-
+  // ── Prompt ────────────────────────────────────────────────────────────────────────────────────
   const prompt = `You are an expert NEET coach and exam analyst.
-Your goal is to produce an actionable score-improvement diagnosis from this attempt.
-Do not give generic advice.
+Your goal is to produce a deeply personalised, actionable improvement plan from the student's attempt data.
+Do not give generic advice. Every insight must be rooted in the supplied data.
 
-Rules:
-- Every weakness must cite real question numbers from the payload.
-- Use provided subtopic, chapter, and subject as the source of truth; do not invent unrelated subtopics.
+PAYLOAD STRUCTURE:
+- score_summary: overall result
+- subject_accuracy / chapter_accuracy: accuracy over ALL 180 questions (unanswered counted as missed)
+- pace_stats: timing patterns
+- accuracy_by_difficulty: performance on easy/medium/hard (total includes unanswered)
+- visual_question_stats: performance on diagram vs text-only questions
+- wrong_rows: every wrong and unanswered question with FULL detail:
+    • question_text, options, correct_option, selected_option (null = unanswered)
+    • explanation: the NCERT-aligned explanation of the correct answer — USE THIS to identify
+      the specific concept gap, formula error, or misconception. Do not invent gaps.
+    • pace_flag: fast_wrong (rushed), slow_wrong (stuck), unanswered
+- correct_rows: correctly answered questions — lightweight, only for strength identification
+
+RULES:
+- Cite real question numbers for every weakness.
+- Use provided subtopic/chapter/subject; do not invent topics.
+- Categorize each error using EXACTLY one of:
+    concept_gap, formula_misremembered, silly_mistake, time_pressure,
+    negative_marking_gamble, option_misread, diagram_misread, language_trap,
+    unit_conversion_error, sign_error
 - Group weaknesses by subtopic inside each chapter.
-- Categorize errors using: concept_gap, formula_misremembered, silly_mistake, time_pressure, negative_marking_gamble, option_misread, diagram_misread, language_trap, unit_conversion_error, sign_error.
-- Prioritize misses on easy questions before medium/hard misses.
-- If NCERT page numbers are uncertain, explicitly say to verify chapter examples instead of inventing pages.
-- For every wrong visual question with an attached image, classify the diagram subtype as one of: circuit, ray_diagram, graph, biological_diagram, chemical_structure, molecular_geometry, data_table, other.
-- For every Chemistry mistake cluster, include 2-3 recurring NCERT keywords in the action text.
-- For every weak subtopic, compute a gap_severity (1-5) where easy misses are weighted highest.
-- Use the supplied aggregate stats (time_aggregates, pace_stats, accuracy_by_difficulty, visual_question_stats) for all numeric claims; do not estimate numbers.
-- Map pace flags explicitly: slow_correct for time_spent_seconds > (1.5 * avg_attempt_time_sec), and fast_wrong for time_spent_seconds < (0.5 * avg_attempt_time_sec).
+- Prioritize easy misses (difficulty=low) over medium/hard misses — these are the highest-yield fixes.
+- For unanswered questions: if from a chapter with low accuracy, flag as avoidance_pattern; if random, flag as time_management.
+- For every Chemistry mistake, include 2-3 specific NCERT reaction names or terminology in the action text.
+- For every weak subtopic, derive gap_severity (1=minor confusion, 5=fundamental gap) from: how many easy questions were missed + whether the explanation reveals a concept gap vs calculation error.
+- For pace flags: fast_wrong = rushed/guessed; slow_wrong = conceptually confused. Use explanation to confirm.
+- For visual questions with images: classify diagram as circuit, ray_diagram, graph, biological_diagram, chemical_structure, molecular_geometry, data_table, or other.
+- When the explanation is available and the student got it wrong, the action must directly reference what the explanation says is the correct concept.
+- Do not invent NCERT page numbers; reference chapter examples instead.
+- Do NOT produce generic study advice like "revise the chapter" — every action must be specific to the identified gap.
+
+CRITICAL — OUTPUT FORMAT:
+You MUST respond with a single JSON object that EXACTLY matches this schema. Use ONLY these top-level keys. No extra keys, no wrapper objects.
+
+{
+  "summary_scoreboard": {
+    "score": 0,
+    "correct": 0,
+    "incorrect": 0,
+    "unanswered": 0,
+    "accuracy_percent": 0.0,
+    "percentile_estimate_note": "<1-sentence estimate>"
+  },
+  "subject_drilldown": [
+    {
+      "subject": "<Physics|Chemistry|Botany|Zoology>",
+      "accuracy_percent": 0.0,
+      "time_spent_seconds": 0,
+      "score_contribution": 0,
+      "weak_chapters": [
+        {
+          "chapter": "<chapter name from payload>",
+          "subtopics": [
+            {
+              "subtopic": "<subtopic name>",
+              "mistake_type_breakdown": [
+                {
+                  "mistake_type": "<concept_gap|formula_misremembered|silly_mistake|time_pressure|negative_marking_gamble|option_misread|diagram_misread|language_trap|unit_conversion_error|sign_error>",
+                  "question_numbers": [1],
+                  "action": "<specific corrective action referencing the explanation>"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "error_patterns_global": [
+    {
+      "mistake_type": "<same enum>",
+      "impact": "<marks lost and subjects affected>",
+      "fix": "<specific fix strategy>"
+    }
+  ],
+  "time_audit": ["<actionable sentence>"],
+  "negative_marking_advice": ["<actionable sentence>"],
+  "fourteen_day_plan": [
+    {
+      "day": 1,
+      "target": "<measurable goal>",
+      "tasks": ["<specific task>"]
+    }
+  ],
+  "quick_wins": ["<chapter where small effort = big marks>"],
+  "strong_chapters": ["<chapter name>"],
+  "motivation_note": "<2-3 sentences of personalised encouragement>"
+}
 `;
 
   const payloadSummary = {
@@ -243,68 +464,36 @@ Rules:
       correct: score.correct,
       incorrect: score.incorrect,
       unanswered: score.unanswered,
-      accuracy_percent: Number(score.accuracyPercent.toFixed(2)),
+      accuracy_of_attempted_pct: Number(score.accuracyPercent.toFixed(2)),
+      accuracy_of_total_pct: pct(score.correct, score.total),
     },
-    time_aggregates: timeAggregates,
+    subject_accuracy: subjectAccuracy,
+    chapter_accuracy: chapterAccuracy,
     pace_stats: {
       avg_attempt_time_sec: avgAttemptTime,
       avg_time_on_correct_sec: avgTimeOnCorrect,
       avg_time_on_incorrect_sec: avgTimeOnIncorrect,
+      fast_threshold_sec: Number(fastThreshold.toFixed(1)),
+      slow_threshold_sec: Number(slowThreshold.toFixed(1)),
       top5_slowest_wrong: top5SlowestWrong,
       top5_fastest_wrong: top5FastestWrong,
     },
     accuracy_by_difficulty: accuracyByDifficulty,
-    visual_question_stats: visualQuestionStats,
-    attempt_rows: attemptedRows,
+    visual_question_stats: visualGroups,
+    wrong_rows: wrongRows,      // wrong + unanswered, full detail with explanation
+    correct_rows: correctRows,  // lightweight, for strength identification only
   };
 
-  const visualPriority = {
-    low: 0,
-    medium: 1,
-    high: 2,
-  } as const;
-  const wrongVisualRows: WrongVisualRow[] = [...incorrectRows]
-    .filter(
-      (row): row is WrongVisualRow =>
-        Boolean(row.has_visual && row.question_image_url && row.selected_option)
-    )
-    .sort((a, b) => visualPriority[a.difficulty_estimate] - visualPriority[b.difficulty_estimate])
-    .slice(0, 15);
+  // Text-only: question_text + explanation in wrong_rows provides full context without images.
+  const parts: any[] = [{ text: prompt }, { text: JSON.stringify(payloadSummary) }];
 
-  const baseParts: any[] = [{ text: prompt }, { text: JSON.stringify(payloadSummary) }];
-  const multimodalParts = [...baseParts];
-  for (const row of wrongVisualRows) {
-    multimodalParts.push({
-      text: `Image context for Q${row.question_number} (${row.subject} - ${row.chapter}).`,
-    });
-    multimodalParts.push({
-      fileData: {
-        mimeType: "image/png",
-        fileUri: row.question_image_url,
-      },
-    });
-  }
+  const response = await model.generateContent({
+    contents: [{ role: "user", parts }],
+    generationConfig: {
+      responseMimeType: "application/json",
+    },
+  });
 
-  let response;
-  try {
-    response = await model.generateContent({
-      contents: [{ role: "user", parts: multimodalParts }],
-      generationConfig: {
-        responseMimeType: "application/json",
-      },
-    });
-  } catch (error) {
-    if (wrongVisualRows.length === 0) {
-      throw error;
-    }
-    response = await model.generateContent({
-      contents: [{ role: "user", parts: baseParts }],
-      generationConfig: {
-        responseMimeType: "application/json",
-      },
-    });
-  }
-
-  const text = response.response.text().trim();
-  return JSON.parse(text) as AnalysisOutput;
+  const text = response.response.text();
+  return parseModelJson<AnalysisOutput>(text);
 }

@@ -33,6 +33,11 @@ export default function ExamPage() {
       .then((rows) => {
         if (!isMounted) return;
         const existing = readAttempt(resolvedPaperId);
+        // #genai - Finished exams open result; a new attempt is started only from instructions (clears storage there).
+        if (existing?.submittedAt) {
+          router.replace(`/test/${resolvedPaperId}/result`);
+          return;
+        }
         const nextAttempt = existing
           ? {
               ...existing,
@@ -55,7 +60,7 @@ export default function ExamPage() {
     return () => {
       isMounted = false;
     };
-  }, [paperId, params.paperId]);
+  }, [paperId, params.paperId, router]);
 
   useEffect(() => {
     if (!attempt) return;

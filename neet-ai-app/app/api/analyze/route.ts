@@ -1,5 +1,6 @@
 // #genai - API route to produce Gemini analysis from attempt.
 import { generateAttemptAnalysis } from "@/lib/gemini";
+import { normalizeAnalysisOutput } from "@/lib/analysis";
 import { getPublishedQuestionsServer } from "@/lib/questions";
 import type { AttemptState } from "@/lib/types";
 
@@ -10,7 +11,8 @@ export async function POST(req: Request) {
       return new Response(JSON.stringify({ error: "Missing attempt payload" }), { status: 400 });
     }
     const questions = await getPublishedQuestionsServer();
-    const analysis = await generateAttemptAnalysis({ attempt: body.attempt, questions });
+    const rawAnalysis = await generateAttemptAnalysis({ attempt: body.attempt, questions });
+    const analysis = normalizeAnalysisOutput(rawAnalysis);
     const payload = JSON.stringify({ analysis });
     const stream = new ReadableStream({
       start(controller) {

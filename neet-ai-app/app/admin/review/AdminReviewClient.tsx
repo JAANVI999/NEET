@@ -2,6 +2,8 @@
 // #genai - Admin review panel: upload images, remove images, mark text-only, fix correct answer, filter by review status.
 
 import { useState, useRef } from "react";
+import Link from "next/link";
+import { AuthNav } from "@/components/AuthNav";
 import { getCorrectOptions } from "@/lib/answers";
 import { normalizeQuestionImageBucket } from "@/lib/questionDisplay";
 import type { QuestionRecord } from "@/lib/types";
@@ -134,6 +136,12 @@ export function AdminReviewClient({ questions }: Props) {
 
   return (
     <div className="mx-auto max-w-5xl p-6">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <Link href="/" className="text-sm text-indigo-600 no-underline hover:underline">
+          ← Home
+        </Link>
+        <AuthNav />
+      </div>
       <h1 className="text-2xl font-bold mb-1">Admin Review — Questions</h1>
       <p className="text-sm text-slate-500 mb-4">
         {questions.length} total · {withImage} have an image · {needsReviewCount} need review

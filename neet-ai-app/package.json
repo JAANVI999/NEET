@@ -11,8 +11,9 @@
     "cleanup-bucket": "node --env-file=.env.local scripts/07_cleanup_bucket.mjs"
   },
   "dependencies": {
-    "@napi-rs/canvas": "^0.1.76",
     "@google/generative-ai": "^0.24.1",
+    "@napi-rs/canvas": "^0.1.76",
+    "@supabase/ssr": "^0.10.3",
     "@supabase/supabase-js": "^2.106.0",
     "clsx": "^2.1.1",
     "katex": "^0.16.47",
