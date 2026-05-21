@@ -1,0 +1,12 @@
+/* #genai - Shared baseline styling for the NEET app. */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-slate-100 text-slate-900;
+}
+
+a {
+  @apply text-indigo-700 hover:underline;
+}

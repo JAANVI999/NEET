@@ -1,0 +1,11 @@
+# #genai - Local build and secret artifacts.
+node_modules
+.next
+out
+dist
+.env.local
+
+data/pages/*
+data/diagrams/*
+!data/pages/.gitkeep
+!data/diagrams/.gitkeep

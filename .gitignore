@@ -1,0 +1,52 @@
+# #genai - Root gitignore for Neet monorepo (local + GitHub)
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+**/.DS_Store
+
+# --- Cursor / IDE (local only, not for GitHub) ---
+.cursor/
+.specstory/
+
+# --- Editor (optional local settings; remove this block if you want shared .vscode) ---
+.vscode/*
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+# --- Environment & secrets (never commit) ---
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# --- Logs & debug ---
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# --- Dependencies & build (also in neet-ai-app/.gitignore) ---
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+**/tsconfig.tsbuildinfo
+
+# --- Generated / bulky JSON (regenerate via scripts) ---
+neet-ai-app/data/questions-final.partial.json
+
+# --- Large source PDFs (keep on disk; do not push to GitHub) ---
+2023/
+2024/
+neet-ai-app/data/pdf/
+
+# --- OS / editor swap ---
+*.swp
+*.swo
+*~
+Thumbs.db
